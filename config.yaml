@@ -1,0 +1,28 @@
+models:
+  card_writer: claude-haiku-5-5  # cheaper model for reading websites
+  judge: claude-sonnet-5-5       # stronger model for the final verdict
+
+search:
+  results_per_request: 20       # CompanyEnrich maximum per request
+  max_candidates_to_verify: 30  # how many get the full Claude check
+  requests_per_second: 5         # rate limit pacing for API calls
+
+crawl:
+  timeout_seconds: 10
+  delay_seconds: 1.0
+  max_chars: 6000
+  max_extra_pages: 5
+  user_agent: "LookalikeEngine/1.0 (automated company research)"
+
+filters:
+  countries: []                  # e.g. ["US", "GB", "IN"]; empty = any
+  min_employees: null
+  max_employees: null
+
+tiers:
+  tier_a_min: 0.80
+  tier_b_min: 0.60
+
+cache_days:
+  website_text: 90
+  company_data: 30
