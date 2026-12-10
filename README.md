@@ -25,6 +25,10 @@ streamlit run app.py
 
 The UI lets you upload/edit seeds, inspect company cards, edit ICP anchors, run `--dry-run` credit estimates, run lookalike verification, mark `good`/`bad` feedback into SQLite, and download CSVs.
 
+### Protecting a Hosted Deployment
+- **Team / Private deployment:** Set `APP_PASSWORD` in your host's environment variables or Streamlit Secrets to require a password before accessing the UI.
+- **Public Bring-Your-Own-Key deployment:** Set `PUBLIC_MODE=true` (and omit server API keys) so visitors enter their own keys and cannot view shared SQLite run history.
+
 ## Checkpoints & CLI Usage
 
 - Database check:

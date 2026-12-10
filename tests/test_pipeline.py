@@ -730,3 +730,19 @@ def test_streamlit_ui_helpers(tmp_path: Path):
     df_all = app.candidates_to_dataframe(loaded, include_rejected=True)
     assert len(df_all) == 2
     conn.close()
+
+
+def test_streamlit_auth_and_public_mode(monkeypatch):
+    import app
+
+    assert app.verify_app_password("secret123", "secret123") is True
+    assert app.verify_app_password("wrong", "secret123") is False
+    assert app.verify_app_password("", "") is True
+
+    monkeypatch.setenv("APP_PASSWORD", "team-pass")
+    monkeypatch.setenv("PUBLIC_MODE", "true")
+    assert app.get_app_secret("APP_PASSWORD") == "team-pass"
+    assert app.is_public_byok_mode() is True
+
+    monkeypatch.setenv("PUBLIC_MODE", "false")
+    assert app.is_public_byok_mode() is False

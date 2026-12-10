@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hmac
 import json
+import os
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -239,8 +241,53 @@ def _list_input_seed_files(input_dir: Path) -> list[Path]:
     )
 
 
+def get_app_secret(name: str) -> str:
+    """Read a secret from environment variables first, then Streamlit st.secrets."""
+    env_val = os.getenv(name, "").strip()
+    if env_val:
+        return env_val
+    try:
+        secret_val = st.secrets.get(name, "")
+        return str(secret_val or "").strip()
+    except Exception:
+        return ""
+
+
+def is_public_byok_mode() -> bool:
+    """Return True when PUBLIC_MODE forces visitors to supply their own API keys."""
+    return get_app_secret("PUBLIC_MODE").lower() in ("1", "true", "yes")
+
+
+def verify_app_password(candidate: str, expected: str) -> bool:
+    """Constant-time password comparison for APP_PASSWORD gate."""
+    if not expected:
+        return True
+    return hmac.compare_digest(candidate or "", expected)
+
+
+def _require_login_if_configured(expected_password: str) -> bool:
+    """Render login form and block app access until APP_PASSWORD is entered."""
+    if not expected_password or st.session_state.get("authenticated"):
+        return True
+
+    st.title("Company Lookalike Engine")
+    st.info("This deployment is password-protected. Enter the access password to continue.")
+    with st.form("login_form"):
+        entered = st.text_input("Access Password", type="password")
+        submitted = st.form_submit_button("Unlock", type="primary")
+
+    if submitted:
+        if verify_app_password(entered, expected_password):
+            st.session_state["authenticated"] = True
+            st.rerun()
+        else:
+            st.error("Incorrect password.")
+    return False
+
+
 def _init_session_state() -> None:
     defaults: dict[str, Any] = {
+        "authenticated": False,
         "seed_result": None,
         "exclude_domains": set(),
         "seed_profiles": None,
@@ -265,11 +312,6 @@ def render_app() -> None:
     )
     _init_session_state()
 
-    st.title("Company Lookalike Engine")
-    st.caption(
-        "Find, verify, and rank B2B lookalike companies from 1–20 seed domains."
-    )
-
     try:
         settings = load_settings(
             config_path=DEFAULT_CONFIG_PATH,
@@ -281,6 +323,15 @@ def render_app() -> None:
         st.error(f"Configuration error: {exc}")
         return
 
+    app_password = get_app_secret("APP_PASSWORD")
+    if not _require_login_if_configured(app_password):
+        return
+
+    st.title("Company Lookalike Engine")
+    st.caption(
+        "Find, verify, and rank B2B lookalike companies from 1–20 seed domains."
+    )
+
     cfg = settings.config
     models_cfg = cfg.get("models", {})
     search_cfg = cfg.get("search", {})
@@ -288,27 +339,39 @@ def render_app() -> None:
     filters_cfg = cfg.get("filters", {})
     tiers_cfg = cfg.get("tiers", {})
     cache_cfg = cfg.get("cache_days", {})
+    public_mode = is_public_byok_mode()
 
     # Sidebar: Keys, Settings, History
     with st.sidebar:
+        if app_password:
+            if st.button("Log out", use_container_width=True):
+                st.session_state["authenticated"] = False
+                st.rerun()
+            st.divider()
+
         st.header("API Keys")
-        env_ce_ok = not _is_placeholder(settings.companyenrich_api_key)
-        env_ant_ok = not _is_placeholder(settings.anthropic_api_key)
+        raw_ce = "" if public_mode else (settings.companyenrich_api_key or get_app_secret("COMPANYENRICH_API_KEY"))
+        raw_ant = "" if public_mode else (settings.anthropic_api_key or get_app_secret("ANTHROPIC_API_KEY"))
+        env_ce_ok = not _is_placeholder(raw_ce)
+        env_ant_ok = not _is_placeholder(raw_ant)
 
         if env_ce_ok and env_ant_ok:
-            st.success("Loaded both keys from .env")
-            ce_key = settings.companyenrich_api_key
-            ant_key = settings.anthropic_api_key
+            st.success("Loaded both keys from server secrets/.env")
+            ce_key = raw_ce
+            ant_key = raw_ant
         else:
-            st.warning("Add keys in .env or enter them below for this session.")
+            if public_mode:
+                st.info("Public mode: enter your own API keys for this session.")
+            else:
+                st.warning("Add keys in .env/Secrets or enter them below for this session.")
             ce_key = st.text_input(
                 "CompanyEnrich API Key",
-                value="" if not env_ce_ok else settings.companyenrich_api_key,
+                value="" if not env_ce_ok else raw_ce,
                 type="password",
             ).strip()
             ant_key = st.text_input(
                 "Anthropic API Key",
-                value="" if not env_ant_ok else settings.anthropic_api_key,
+                value="" if not env_ant_ok else raw_ant,
                 type="password",
             ).strip()
 
@@ -376,44 +439,45 @@ def render_app() -> None:
             )
         )
 
-        st.divider()
-        st.header("Past Runs (SQLite)")
-        conn = init_db(settings.db_path)
-        try:
-            recent_runs = list_recent_runs(conn)
-        finally:
-            conn.close()
+        if not public_mode:
+            st.divider()
+            st.header("Past Runs (SQLite)")
+            conn = init_db(settings.db_path)
+            try:
+                recent_runs = list_recent_runs(conn)
+            finally:
+                conn.close()
 
-        completed_runs = [r for r in recent_runs if r["candidate_count"] > 0]
-        if completed_runs:
-            run_labels = {
-                r["id"]: f"Run #{r['id']} • {r['created_at'][:10]} • {r['candidate_count']} cands ({r['status']})"
-                for r in completed_runs
-            }
-            selected_run_id = st.selectbox(
-                "Load saved run",
-                options=list(run_labels.keys()),
-                format_func=lambda rid: run_labels[rid],
-            )
-            if st.button("Load Run Results", use_container_width=True):
-                conn = init_db(settings.db_path)
-                try:
-                    loaded = load_run_candidates(conn, selected_run_id)
-                finally:
-                    conn.close()
-                st.session_state["run_results"] = loaded
-                st.session_state["active_run_id"] = selected_run_id
-                run_meta = next(
-                    (r for r in completed_runs if r["id"] == selected_run_id),
-                    None,
+            completed_runs = [r for r in recent_runs if r["candidate_count"] > 0]
+            if completed_runs:
+                run_labels = {
+                    r["id"]: f"Run #{r['id']} • {r['created_at'][:10]} • {r['candidate_count']} cands ({r['status']})"
+                    for r in completed_runs
+                }
+                selected_run_id = st.selectbox(
+                    "Load saved run",
+                    options=list(run_labels.keys()),
+                    format_func=lambda rid: run_labels[rid],
                 )
-                st.session_state["last_credits_spent"] = (
-                    run_meta["credits_used"] if run_meta else 0
-                )
-                st.session_state["last_export_path"] = None
-                st.success(f"Loaded Run #{selected_run_id}")
-        else:
-            st.caption("No completed runs with candidates yet.")
+                if st.button("Load Run Results", use_container_width=True):
+                    conn = init_db(settings.db_path)
+                    try:
+                        loaded = load_run_candidates(conn, selected_run_id)
+                    finally:
+                        conn.close()
+                    st.session_state["run_results"] = loaded
+                    st.session_state["active_run_id"] = selected_run_id
+                    run_meta = next(
+                        (r for r in completed_runs if r["id"] == selected_run_id),
+                        None,
+                    )
+                    st.session_state["last_credits_spent"] = (
+                        run_meta["credits_used"] if run_meta else 0
+                    )
+                    st.session_state["last_export_path"] = None
+                    st.success(f"Loaded Run #{selected_run_id}")
+            else:
+                st.caption("No completed runs with candidates yet.")
 
     # Step 1: Seeds & Exclusions
     st.subheader("1. Seeds & Exclusions")
