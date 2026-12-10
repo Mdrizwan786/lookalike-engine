@@ -7,18 +7,11 @@ import json
 import os
 import sqlite3
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import anthropic
 import pandas as pd
 import streamlit as st
 
-from engine.candidates import (
-    CompanyEnrichError,
-    dry_run_estimate,
-    find_candidates,
-)
-from engine.crawl import crawl_company_site
 from engine.db import (
     DEFAULT_CONFIG_PATH,
     DEFAULT_DB_PATH,
@@ -34,7 +27,6 @@ from engine.db import (
     upsert_candidate,
 )
 from engine.export import EXPORT_COLUMNS, build_output_path, export_lookalikes_csv
-from engine.judge import judge_candidate
 from engine.normalize import (
     RejectedRow,
     SeedCompany,
@@ -43,12 +35,9 @@ from engine.normalize import (
     load_exclude_csv,
     load_seeds_csv,
 )
-from engine.profile import (
-    AnchorGroup,
-    build_company_card,
-    generate_icp_anchors,
-)
-from engine.score import pre_score_candidates, score_and_classify
+
+if TYPE_CHECKING:
+    from engine.profile import AnchorGroup
 
 
 def clean_seed_rows(
@@ -609,6 +598,10 @@ def render_app() -> None:
             if _is_placeholder(ant_key):
                 st.error("Please add a valid ANTHROPIC_API_KEY in .env or the sidebar.")
             else:
+                import anthropic
+                from engine.crawl import crawl_company_site
+                from engine.profile import build_company_card, generate_icp_anchors
+
                 conn = init_db(settings.db_path)
                 claude_client = anthropic.Anthropic(api_key=ant_key)
                 progress_bar = st.progress(0.0, text="Crawling and profiling seeds...")
@@ -672,6 +665,8 @@ def render_app() -> None:
                 st.json(sp["card"])
 
     if anchor_groups:
+        from engine.profile import AnchorGroup
+
         st.markdown("**Review or edit ICP Anchor(s) before searching:**")
         edited_groups: list[AnchorGroup] = []
         for idx, grp in enumerate(anchor_groups):
@@ -706,6 +701,8 @@ def render_app() -> None:
                 if _is_placeholder(ce_key):
                     st.error("Please add a valid COMPANYENRICH_API_KEY in .env or the sidebar.")
                 else:
+                    from engine.candidates import CompanyEnrichError, dry_run_estimate
+
                     try:
                         with st.spinner("Querying CompanyEnrich free count/preview..."):
                             summary = dry_run_estimate(
@@ -727,6 +724,13 @@ def render_app() -> None:
                 if _is_placeholder(ce_key) or _is_placeholder(ant_key):
                     st.error("Both COMPANYENRICH_API_KEY and ANTHROPIC_API_KEY are required.")
                 else:
+                    import anthropic
+                    from engine.candidates import find_candidates
+                    from engine.crawl import crawl_company_site
+                    from engine.judge import judge_candidate
+                    from engine.profile import build_company_card
+                    from engine.score import pre_score_candidates, score_and_classify
+
                     conn = init_db(settings.db_path)
                     claude_client = anthropic.Anthropic(api_key=ant_key)
                     judge_model = str(models_cfg.get("judge", "claude-sonnet-5-5"))
