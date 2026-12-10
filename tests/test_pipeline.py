@@ -661,3 +661,72 @@ cache_days:
     assert len(out_df) == 1
     assert out_df.loc[0, "domain"] == "justworks.com"
     assert out_df.loc[0, "tier"] == "Tier A"
+
+
+def test_streamlit_ui_helpers(tmp_path: Path):
+    import app
+    from engine.db import create_run, save_feedback, update_run, upsert_candidate
+
+    seed_res = app.clean_seed_rows(
+        [
+            {"company_name": "Gusto", "domain": "https://www.gusto.com/about"},
+            {"company_name": "Gmail", "domain": "gmail.com"},
+            {"company_name": "Gusto Dup", "domain": "gusto.com"},
+            {"company_name": "", "domain": ""},
+        ]
+    )
+    assert [s.domain for s in seed_res.kept] == ["gusto.com"]
+    assert len(seed_res.rejected) == 2
+
+    excluded = app.parse_exclude_domains("stripe.com, https://www.adyen.com/login\ngmail.com")
+    assert excluded == {"stripe.com", "adyen.com"}
+
+    conn = init_db(tmp_path / "cache.db")
+    run_id = create_run(conn, [{"company_name": "Gusto", "domain": "gusto.com"}], {})
+    upsert_candidate(
+        conn,
+        run_id,
+        {
+            "domain": "justworks.com",
+            "company_name": "Justworks",
+            "country": "US",
+            "employees": "51-200",
+            "industry": "HR Software",
+            "matched_seeds": ["gusto.com"],
+            "overlapping_capabilities": ["payroll"],
+            "reason": "Strong payroll match.",
+            "final_score": 0.88,
+            "tier": "Tier A",
+            "judge_passed": 1,
+            "judge_confidence": 0.9,
+        },
+    )
+    upsert_candidate(
+        conn,
+        run_id,
+        {
+            "domain": "badco.com",
+            "company_name": "BadCo",
+            "final_score": 0.25,
+            "tier": "Rejected",
+            "judge_passed": 0,
+        },
+    )
+    update_run(conn, run_id, credits_used=50, status="completed")
+    save_feedback(conn, "justworks.com", "good", run_id=run_id)
+
+    runs = app.list_recent_runs(conn)
+    assert len(runs) == 1
+    assert runs[0]["candidate_count"] == 2
+
+    loaded = app.load_run_candidates(conn, run_id)
+    assert loaded[0]["domain"] == "justworks.com"
+    assert loaded[0]["feedback"] == "good"
+
+    df_ab = app.candidates_to_dataframe(loaded, include_rejected=False)
+    assert list(df_ab["domain"]) == ["justworks.com"]
+    assert list(df_ab.columns) == EXPORT_COLUMNS
+
+    df_all = app.candidates_to_dataframe(loaded, include_rejected=True)
+    assert len(df_all) == 2
+    conn.close()

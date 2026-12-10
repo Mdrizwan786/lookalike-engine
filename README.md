@@ -15,7 +15,17 @@ Python CLI tool that turns 1–20 seed company domains into a ranked, Claude-ver
    ```
 3. Add 1–20 seed companies in `data/input/seeds.csv` and optional exclusions in `data/input/exclude.csv`.
 
-## Checkpoints & Usage
+## Web UI (Streamlit)
+
+Launch the browser UI inside `lookalike-engine` (with `.venv` activated):
+
+```powershell
+streamlit run app.py
+```
+
+The UI lets you upload/edit seeds, inspect company cards, edit ICP anchors, run `--dry-run` credit estimates, run lookalike verification, mark `good`/`bad` feedback into SQLite, and download CSVs.
+
+## Checkpoints & CLI Usage
 
 - Database check:
   ```powershell
