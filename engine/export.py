@@ -134,3 +134,36 @@ def import_feedback_csv(
         saved += 1
 
     return saved, skipped
+
+
+def append_exclusions_csv(exclude_path: Path, domains: list[str] | set[str]) -> int:
+    """Append cleaned domains to exclude.csv without duplicates.
+
+    Returns the count of newly added domains.
+    """
+    existing: set[str] = set()
+    if exclude_path.exists():
+        try:
+            df = pd.read_csv(exclude_path, dtype=str, keep_default_na=False)
+            df.columns = [str(col).strip().lower() for col in df.columns]
+            if "domain" in df.columns:
+                for raw in df["domain"]:
+                    cleaned, _ = clean_domain(raw)
+                    if cleaned:
+                        existing.add(cleaned)
+        except pd.errors.EmptyDataError:
+            pass
+
+    to_add: set[str] = set()
+    for raw in domains:
+        cleaned, _ = clean_domain(raw)
+        if cleaned and cleaned not in existing:
+            to_add.add(cleaned)
+
+    if not to_add and exclude_path.exists():
+        return 0
+
+    merged = sorted(existing | to_add)
+    exclude_path.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame({"domain": merged}).to_csv(exclude_path, index=False, encoding="utf-8")
+    return len(to_add)

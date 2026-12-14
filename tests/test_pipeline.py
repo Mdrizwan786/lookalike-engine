@@ -870,3 +870,120 @@ def test_judge_prompt_caching_and_parallel_runner(tmp_path: Path):
     assert crawl_calls == []
     assert all(c["judge_passed"] == 1 for c in cands)
     conn.close()
+
+
+def test_credit_saving_gates_and_auto_exclude(tmp_path: Path):
+    from engine.export import append_exclusions_csv
+    from engine.runner import verify_candidates_parallel
+
+    # 1. min_pre_score skips weak pre-scored leads before Claude
+    seed_profiles = [
+        {
+            "company_name": "Gusto",
+            "domain": "gusto.com",
+            "card": {
+                "core_business": "B2B payroll SaaS",
+                "buyer": "HR managers",
+                "business_model": "B2B SaaS",
+                "capabilities": ["payroll"],
+                "industries_served": ["Cross-industry"],
+                "b2b_or_b2c": "B2B",
+            },
+        }
+    ]
+    cands = [
+        {
+            "domain": "strong.com",
+            "company_name": "StrongPay",
+            "country": "US",
+            "description": "B2B payroll SaaS",
+            "vote_count": 2,
+            "provider_score": 0.9,
+            "anchor_group": "Payroll",
+        },
+        {
+            "domain": "weak.com",
+            "company_name": "WeakCo",
+            "country": "FR",
+            "description": "Bakery",
+            "vote_count": 1,
+            "provider_score": 0.01,
+            "anchor_group": "Payroll",
+        },
+    ]
+    _, to_verify = pre_score_candidates(
+        cands,
+        seed_profiles,
+        target_countries=["US"],
+        min_pre_score=0.50,
+    )
+    assert [c["domain"] for c in to_verify] == ["strong.com"]
+
+    # 2. B2C candidate skips Sonnet judge when seeds are B2B
+    conn = init_db(tmp_path / "cache.db")
+    judge_calls = 0
+
+    class B2CFakeClaude:
+        def __init__(self):
+            self.messages = self
+
+        def create(self, **kwargs):
+            nonlocal judge_calls
+            sys_text = str(kwargs.get("system", ""))
+            if "ICP Anchor" in sys_text:
+                judge_calls += 1
+                raise AssertionError("Sonnet judge should be skipped for B2C mismatch!")
+            return SimpleNamespace(
+                content=[
+                    SimpleNamespace(
+                        type="text",
+                        text=json.dumps(
+                            {
+                                "core_business": "Consumer personal budget app",
+                                "buyer": "Individual consumers",
+                                "business_model": "B2C Freemium",
+                                "capabilities": ["budgeting"],
+                                "industries_served": ["Consumer"],
+                                "b2b_or_b2c": "B2C",
+                            }
+                        ),
+                    )
+                ]
+            )
+
+    b2c_cand = [
+        {
+            "domain": "consumerapp.com",
+            "company_name": "ConsumerApp",
+            "description": "Personal budgeting app",
+            "anchor_group": "Payroll",
+        }
+    ]
+    groups = [AnchorGroup(group_name="Payroll", anchor="B2B payroll SaaS", seed_domains=["gusto.com"])]
+    verify_candidates_parallel(
+        conn,
+        B2CFakeClaude(),
+        "claude-haiku-5-5",
+        "claude-sonnet-5-5",
+        b2c_cand,
+        seed_profiles=seed_profiles,
+        groups=groups,
+        crawl_cfg={"max_chars": 3500},
+        max_workers=1,
+        skip_crawl=True,
+    )
+    assert judge_calls == 0
+    assert b2c_cand[0]["judge_passed"] == 0
+    assert "Skipped Sonnet judge" in b2c_cand[0]["reason"]
+    conn.close()
+
+    # 3. append_exclusions_csv deduplicates and merges cleanly
+    excl_path = tmp_path / "exclude.csv"
+    excl_path.write_text("domain\nexisting.com\n", encoding="utf-8")
+    added = append_exclusions_csv(
+        excl_path,
+        ["https://www.consumerapp.com/about", "existing.com", "badco.com"],
+    )
+    assert added == 2
+    saved_df = pd.read_csv(excl_path, dtype=str)
+    assert list(saved_df["domain"]) == ["badco.com", "consumerapp.com", "existing.com"]

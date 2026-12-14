@@ -150,6 +150,21 @@ def profile_seeds_parallel(
     return [results_by_domain[s.domain] for s in seeds]
 
 
+def _dominant_b2b_mode(seed_cards: list[dict[str, Any]]) -> str | None:
+    """Return 'B2B' or 'B2C' only if all known seed cards share that model."""
+    modes: set[str] = set()
+    for item in seed_cards:
+        card = item.get("card") or item
+        val = str(card.get("b2b_or_b2c") or "").strip().upper()
+        if val in ("B2B", "B2C"):
+            modes.add(val)
+        elif val == "BOTH":
+            return None
+    if len(modes) == 1:
+        return next(iter(modes))
+    return None
+
+
 def _verify_one_candidate(
     cand: dict[str, Any],
     *,
@@ -196,6 +211,21 @@ def _verify_one_candidate(
             conn=None,
         )
         card_from_cache = False
+
+    expected_mode = _dominant_b2b_mode(grp_seed_cards)
+    cand_mode = str(cand_card.get("b2b_or_b2c") or "").strip().upper()
+    if expected_mode and cand_mode in ("B2B", "B2C") and cand_mode != expected_mode:
+        verdict = {
+            "same_core_business": "no",
+            "same_buyer": "no",
+            "passed": False,
+            "overlapping_capabilities": [],
+            "confidence": 0.1,
+            "reason": (
+                f"Skipped Sonnet judge: candidate is {cand_mode} while seed companies are {expected_mode}."
+            ),
+        }
+        return cand, crawl_res, cand_card, card_from_cache, verdict
 
     verdict = judge_candidate(
         claude_client,

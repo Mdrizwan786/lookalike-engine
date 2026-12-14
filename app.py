@@ -26,7 +26,12 @@ from engine.db import (
     update_run,
     upsert_candidate,
 )
-from engine.export import EXPORT_COLUMNS, build_output_path, export_lookalikes_csv
+from engine.export import (
+    EXPORT_COLUMNS,
+    append_exclusions_csv,
+    build_output_path,
+    export_lookalikes_csv,
+)
 from engine.normalize import (
     RejectedRow,
     SeedCompany,
@@ -423,7 +428,7 @@ def render_app() -> None:
                 "Tier B minimum score",
                 min_value=0.30,
                 max_value=0.90,
-                value=float(tiers_cfg.get("tier_b_min", 0.60)),
+                value=float(tiers_cfg.get("tier_b_min", 0.50)),
                 step=0.01,
             )
         )
@@ -765,6 +770,7 @@ def render_app() -> None:
                             )
                             st.warning("No candidates returned after exclusions/filters.")
                         else:
+                            min_pre_score = float(search_cfg.get("min_pre_score", 0.35))
                             all_cands, to_verify = pre_score_candidates(
                                 candidates,
                                 seed_profiles,
@@ -772,6 +778,7 @@ def render_app() -> None:
                                 min_employees=min_employees,
                                 max_employees=max_employees,
                                 max_to_verify=max_verify,
+                                min_pre_score=min_pre_score,
                             )
 
                             verify_bar = st.progress(0.0, text="Verifying candidates in parallel...")
@@ -887,7 +894,7 @@ def render_app() -> None:
                 key="results_feedback_editor",
             )
 
-            col_save, col_dl = st.columns(2)
+            col_save, col_dl, col_excl = st.columns(3)
             with col_save:
                 if st.button("Save Feedback to SQLite", use_container_width=True):
                     conn = init_db(settings.db_path)
@@ -928,6 +935,24 @@ def render_app() -> None:
                     mime="text/csv",
                     use_container_width=True,
                 )
+
+            with col_excl:
+                judge_failed = [
+                    str(c["domain"])
+                    for c in run_results
+                    if c.get("judge_passed") == 0
+                ]
+                if st.button(
+                    f"Exclude {len(judge_failed)} Judge-Rejected",
+                    disabled=(len(judge_failed) == 0),
+                    use_container_width=True,
+                    help="Save judge-failed domains to data/input/exclude.csv so CompanyEnrich skips them on future runs.",
+                ):
+                    added = append_exclusions_csv(
+                        settings.project_root / "data" / "input" / "exclude.csv",
+                        judge_failed,
+                    )
+                    st.success(f"Added {added} domain(s) to exclude.csv.")
 
 
 if __name__ == "__main__":

@@ -31,6 +31,7 @@ from engine.db import (
     upsert_candidate,
 )
 from engine.export import (
+    append_exclusions_csv,
     build_output_path,
     export_lookalikes_csv,
     import_feedback_csv,
@@ -93,6 +94,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Load good/bad feedback marks from an output CSV into data/cache.db and exit.",
     )
+    parser.add_argument(
+        "--auto-exclude-rejected",
+        action="store_true",
+        help="Append judge-rejected domains (judge_passed=0) to the exclude CSV to avoid re-paying on future runs.",
+    )
     return parser.parse_args(argv)
 
 
@@ -137,6 +143,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
     )
     requests_per_second = float(search_cfg.get("requests_per_second", 5.0))
     max_workers = int(search_cfg.get("max_workers", 6))
+    min_pre_score = float(search_cfg.get("min_pre_score", 0.35))
     website_cache_days = int(cache_cfg.get("website_text", 90))
     countries = list(filters_cfg.get("countries") or [])
     min_employees = filters_cfg.get("min_employees")
@@ -299,9 +306,12 @@ def run_pipeline(args: argparse.Namespace) -> int:
             min_employees=min_employees,
             max_employees=max_employees,
             max_to_verify=max_verify,
+            min_pre_score=min_pre_score,
         )
+        skipped_low_pre = len(all_candidates) - len(to_verify)
         console.print(
-            f"  Pre-scored all {len(all_candidates)} candidate(s); verifying top [bold]{len(to_verify)}[/bold] with Claude."
+            f"  Pre-scored all {len(all_candidates)} candidate(s); verifying top [bold]{len(to_verify)}[/bold] with Claude"
+            + (f" ({skipped_low_pre} skipped below limit/min_pre_score)." if skipped_low_pre else ".")
         )
 
         # Stage 5: Verify top candidates with Claude
@@ -361,6 +371,15 @@ def run_pipeline(args: argparse.Namespace) -> int:
             f"Tier B: [bold]{tier_b_count}[/bold] | Rejected (saved in DB): [bold]{rejected_count}[/bold]"
         )
         console.print(f"Exported {exported_count} row(s) to: [bold]{written_path}[/bold]")
+        if args.auto_exclude_rejected:
+            judge_failed_domains = [
+                c["domain"] for c in scored_all if c.get("judge_passed") == 0
+            ]
+            target_excl = args.exclude or (settings.project_root / "data" / "input" / "exclude.csv")
+            added_excl = append_exclusions_csv(target_excl, judge_failed_domains)
+            console.print(
+                f"Auto-excluded {added_excl} judge-rejected domain(s) into {target_excl}."
+            )
         return 0
 
     except AnchorRejectedError as exc:

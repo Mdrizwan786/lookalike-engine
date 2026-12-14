@@ -5,6 +5,7 @@ models:
 search:
   results_per_request: 20       # CompanyEnrich maximum per request
   max_candidates_to_verify: 30  # how many get the full Claude check
+  min_pre_score: 0.35           # skip Claude on weak pre-scored leads
   requests_per_second: 5         # rate limit pacing for API calls
   max_workers: 6                 # parallel companies during crawl/verify
 
@@ -22,7 +23,7 @@ filters:
 
 tiers:
   tier_a_min: 0.80
-  tier_b_min: 0.60
+  tier_b_min: 0.50
 
 cache_days:
   website_text: 90

@@ -127,6 +127,7 @@ def pre_score_candidates(
     min_employees: int | None = None,
     max_employees: int | None = None,
     max_to_verify: int = 150,
+    min_pre_score: float = 0.0,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Score all candidates cheaply using provider score, TF-IDF, fit, and vote count.
 
@@ -159,7 +160,8 @@ def pre_score_candidates(
         cand["pre_score"] = round(pre, 4)
 
     ranked = sorted(candidates, key=lambda c: c["pre_score"], reverse=True)
-    to_verify = ranked[: max(0, int(max_to_verify))]
+    eligible = [c for c in ranked if c["pre_score"] >= float(min_pre_score)]
+    to_verify = eligible[: max(0, int(max_to_verify))]
     return ranked, to_verify
 
 
