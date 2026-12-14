@@ -987,3 +987,19 @@ def test_credit_saving_gates_and_auto_exclude(tmp_path: Path):
     assert added == 2
     saved_df = pd.read_csv(excl_path, dtype=str)
     assert list(saved_df["domain"]) == ["badco.com", "consumerapp.com", "existing.com"]
+
+
+def test_stage_strip_progression():
+    import app
+
+    s0 = app.compute_stage_statuses(seed_ready=False, anchor_ready=False, results_ready=False)
+    assert [x["status"] for x in s0] == ["active", "locked", "locked", "locked"]
+
+    s1 = app.compute_stage_statuses(seed_ready=True, anchor_ready=False, results_ready=False)
+    assert [x["status"] for x in s1] == ["done", "active", "locked", "locked"]
+
+    s2 = app.compute_stage_statuses(seed_ready=True, anchor_ready=True, results_ready=False)
+    assert [x["status"] for x in s2] == ["done", "done", "active", "locked"]
+
+    s3 = app.compute_stage_statuses(seed_ready=True, anchor_ready=True, results_ready=True)
+    assert [x["status"] for x in s3] == ["done", "done", "done", "active"]
