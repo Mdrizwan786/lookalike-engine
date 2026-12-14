@@ -38,6 +38,26 @@ def _to_yes_no(value: Any) -> str:
     return "no"
 
 
+MAX_REFERENCE_SEED_CARDS = 4
+
+
+def _compact_seed_examples(seed_cards: list[dict[str, Any]]) -> str:
+    """Keep at most MAX_REFERENCE_SEED_CARDS compactly serialized to save judge tokens."""
+    sample = []
+    for item in seed_cards[:MAX_REFERENCE_SEED_CARDS]:
+        if "card" in item:
+            sample.append(
+                {
+                    "company_name": item.get("company_name", ""),
+                    "domain": item.get("domain", ""),
+                    "card": item["card"],
+                }
+            )
+        else:
+            sample.append(item)
+    return json.dumps(sample, separators=(",", ":"))
+
+
 def judge_candidate(
     client: anthropic.Anthropic,
     model: str,
@@ -58,31 +78,30 @@ def judge_candidate(
       confidence (float 0..1),
       reason (str)
     """
-    system_prompt = (
+    base_instructions = (
         "You are a strict B2B market analyst verifying lookalike companies. "
         "Reject companies that merely operate in the same broad industry if they sell a different core product or target a different buyer. "
-        "Reply ONLY with valid JSON."
+        "Reply ONLY with valid JSON with keys: same_core_business ('yes'|'no'), same_buyer ('yes'|'no'), "
+        "overlapping_capabilities (list), confidence (0.0..1.0), reason (one concise sentence)."
     )
+    shared_context = (
+        f"ICP Anchor:\n{anchor}\n\n"
+        f"Reference Seed Cards (sample):\n{_compact_seed_examples(seed_cards)}"
+    )
+    system_prompt = f"{base_instructions}\n\n{shared_context}"
+    system_blocks = [
+        {"type": "text", "text": base_instructions},
+        {
+            "type": "text",
+            "text": shared_context,
+            "cache_control": {"type": "ephemeral"},
+        },
+    ]
 
-    user_prompt = f"""Compare the candidate company against the ICP anchor and seed company cards.
-
-ICP Anchor:
-{anchor}
-
-Seed Company Cards (reference examples):
-{json.dumps(seed_cards, indent=2)}
-
-Candidate Company: {candidate_name} ({candidate_domain})
-Candidate Card:
-{json.dumps(candidate_card, indent=2)}
-
-Return ONLY JSON with these exact keys:
-- "same_core_business": "yes" or "no"
-- "same_buyer": "yes" or "no"
-- "overlapping_capabilities": list of specific overlapping capabilities (empty list if none)
-- "confidence": number between 0.0 and 1.0 representing how strong a lookalike this is
-- "reason": one concise sentence explaining why it passes or fails
-"""
+    user_prompt = (
+        f"Candidate Company: {candidate_name} ({candidate_domain})\n"
+        f"Candidate Card:\n{json.dumps(candidate_card, separators=(',', ':'))}"
+    )
 
     raw = _call_claude_json(
         client,
@@ -91,6 +110,8 @@ Return ONLY JSON with these exact keys:
         user_prompt,
         max_tokens=4096,
         json_schema=JUDGE_JSON_SCHEMA,
+        effort="medium",
+        system_blocks=system_blocks,
     )
     same_business = _to_yes_no(raw.get("same_core_business"))
     same_buyer = _to_yes_no(raw.get("same_buyer"))

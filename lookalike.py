@@ -35,14 +35,13 @@ from engine.export import (
     export_lookalikes_csv,
     import_feedback_csv,
 )
-from engine.judge import judge_candidate
 from engine.normalize import load_exclude_csv, load_seeds_csv
 from engine.profile import (
     AnchorRejectedError,
-    build_company_card,
     generate_icp_anchors,
     prompt_anchor_approval,
 )
+from engine.runner import profile_seeds_parallel, verify_candidates_parallel
 from engine.score import pre_score_candidates, score_and_classify
 
 console = Console()
@@ -137,6 +136,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
         else int(search_cfg.get("max_candidates_to_verify", 150))
     )
     requests_per_second = float(search_cfg.get("requests_per_second", 5.0))
+    max_workers = int(search_cfg.get("max_workers", 6))
     website_cache_days = int(cache_cfg.get("website_text", 90))
     countries = list(filters_cfg.get("countries") or [])
     min_employees = filters_cfg.get("min_employees")
@@ -177,7 +177,6 @@ def run_pipeline(args: argparse.Namespace) -> int:
 
         # Stage 2: Profile seeds
         console.print("\n[bold cyan]Stage 2:[/bold cyan] Reading seed websites and building company cards...")
-        seed_profiles: list[dict[str, Any]] = []
         with Progress(
             SpinnerColumn(),
             TextColumn("[progress.description]{task.description}"),
@@ -186,45 +185,32 @@ def run_pipeline(args: argparse.Namespace) -> int:
             console=console,
         ) as progress:
             task = progress.add_task("Profiling seeds", total=len(seed_result.kept))
-            for seed in seed_result.kept:
-                progress.update(task, description=f"Crawling & profiling {seed.domain}")
-                crawl_res = crawl_company_site(
-                    seed.domain,
-                    conn,
-                    cache_days=website_cache_days,
-                    timeout_seconds=float(crawl_cfg.get("timeout_seconds", 10)),
-                    delay_seconds=float(crawl_cfg.get("delay_seconds", 1.0)),
-                    max_chars=int(crawl_cfg.get("max_chars", 6000)),
-                    max_extra_pages=int(crawl_cfg.get("max_extra_pages", 5)),
-                    user_agent=str(
-                        crawl_cfg.get(
-                            "user_agent",
-                            "LookalikeEngine/1.0 (automated company research)",
-                        )
-                    ),
+
+            def _seed_progress(done: int, total: int, dom: str) -> None:
+                progress.update(
+                    task,
+                    completed=done,
+                    description=f"Profiled {dom} ({done}/{total})",
                 )
-                if crawl_res.blocked_or_failed:
-                    console.print(
-                        f"  [yellow]Could not read website for {seed.domain}[/yellow]"
-                        + (f" ({crawl_res.note})" if crawl_res.note else "")
-                    )
-                card, _ = build_company_card(
-                    claude_client,
-                    card_model,
-                    seed.domain,
-                    seed.company_name,
-                    crawl_res.text,
-                    conn,
-                    cache_days=website_cache_days,
+
+            def _seed_crawl_failed(dom: str, note: str) -> None:
+                console.print(
+                    f"  [yellow]Could not read website for {dom}[/yellow]"
+                    + (f" ({note})" if note else "")
                 )
-                seed_profiles.append(
-                    {
-                        "company_name": seed.company_name,
-                        "domain": seed.domain,
-                        "card": card,
-                    }
-                )
-                progress.advance(task)
+
+            seed_profiles = profile_seeds_parallel(
+                conn,
+                claude_client,
+                card_model,
+                seed_result.kept,
+                crawl_cfg=crawl_cfg,
+                website_cache_days=website_cache_days,
+                max_workers=max_workers,
+                on_progress=_seed_progress,
+                on_crawl_failed=_seed_crawl_failed,
+                crawl_fn=crawl_company_site,
+            )
 
         # Stage 3: ICP Anchor & human approval
         console.print("\n[bold cyan]Stage 3:[/bold cyan] Writing ICP anchor(s)...")
@@ -320,9 +306,6 @@ def run_pipeline(args: argparse.Namespace) -> int:
 
         # Stage 5: Verify top candidates with Claude
         console.print("\n[bold cyan]Stage 5:[/bold cyan] Verifying top candidates against ICP anchor...")
-        seed_profile_by_domain = {sp["domain"]: sp for sp in seed_profiles}
-        anchor_by_group = {g.group_name: g for g in groups}
-
         with Progress(
             SpinnerColumn(),
             TextColumn("[progress.description]{task.description}"),
@@ -331,64 +314,28 @@ def run_pipeline(args: argparse.Namespace) -> int:
             console=console,
         ) as progress:
             task = progress.add_task("Verifying candidates", total=len(to_verify))
-            for cand in to_verify:
-                dom = cand["domain"]
-                progress.update(task, description=f"Verifying {dom}")
-                crawl_res = crawl_company_site(
-                    dom,
-                    conn,
-                    cache_days=website_cache_days,
-                    timeout_seconds=float(crawl_cfg.get("timeout_seconds", 10)),
-                    delay_seconds=float(crawl_cfg.get("delay_seconds", 1.0)),
-                    max_chars=int(crawl_cfg.get("max_chars", 6000)),
-                    max_extra_pages=int(crawl_cfg.get("max_extra_pages", 5)),
-                    user_agent=str(
-                        crawl_cfg.get(
-                            "user_agent",
-                            "LookalikeEngine/1.0 (automated company research)",
-                        )
-                    ),
-                )
-                source_text = crawl_res.text
-                if not source_text and cand.get("description"):
-                    source_text = (
-                        f"CompanyEnrich summary: {cand['description']}\n"
-                        f"Industry: {cand.get('industry', '')}\n"
-                        f"Employees: {cand.get('employees', '')}\n"
-                        f"Country: {cand.get('country', '')}"
-                    )
 
-                cand_card, _ = build_company_card(
-                    claude_client,
-                    card_model,
-                    dom,
-                    cand.get("company_name") or dom,
-                    source_text,
-                    conn,
-                    cache_days=website_cache_days,
+            def _verify_progress(done: int, total: int, dom: str) -> None:
+                progress.update(
+                    task,
+                    completed=done,
+                    description=f"Verified {dom} ({done}/{total})",
                 )
 
-                grp = anchor_by_group.get(cand.get("anchor_group", "")) or groups[0]
-                grp_seed_cards = [
-                    seed_profile_by_domain[sd]
-                    for sd in grp.seed_domains
-                    if sd in seed_profile_by_domain
-                ]
-
-                verdict = judge_candidate(
-                    claude_client,
-                    judge_model,
-                    anchor=grp.anchor,
-                    seed_cards=grp_seed_cards or seed_profiles,
-                    candidate_name=cand.get("company_name") or dom,
-                    candidate_domain=dom,
-                    candidate_card=cand_card,
-                )
-                cand["judge_passed"] = 1 if verdict["passed"] else 0
-                cand["judge_confidence"] = verdict["confidence"]
-                cand["overlapping_capabilities"] = verdict["overlapping_capabilities"]
-                cand["reason"] = verdict["reason"]
-                progress.advance(task)
+            verify_candidates_parallel(
+                conn,
+                claude_client,
+                card_model,
+                judge_model,
+                to_verify,
+                seed_profiles=seed_profiles,
+                groups=groups,
+                crawl_cfg=crawl_cfg,
+                website_cache_days=website_cache_days,
+                max_workers=max_workers,
+                on_progress=_verify_progress,
+                crawl_fn=crawl_company_site,
+            )
 
         # Stage 6: Final score, save to SQLite, export CSV
         console.print("\n[bold cyan]Stage 6:[/bold cyan] Scoring and exporting results...")

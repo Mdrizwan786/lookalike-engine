@@ -599,51 +599,30 @@ def render_app() -> None:
                 st.error("Please add a valid ANTHROPIC_API_KEY in .env or the sidebar.")
             else:
                 import anthropic
-                from engine.crawl import crawl_company_site
-                from engine.profile import build_company_card, generate_icp_anchors
+                from engine.profile import generate_icp_anchors
+                from engine.runner import profile_seeds_parallel
 
                 conn = init_db(settings.db_path)
                 claude_client = anthropic.Anthropic(api_key=ant_key)
-                progress_bar = st.progress(0.0, text="Crawling and profiling seeds...")
-                profiles: list[dict[str, Any]] = []
+                max_workers = int(search_cfg.get("max_workers", 6))
+                progress_bar = st.progress(0.0, text="Crawling and profiling seeds in parallel...")
                 try:
-                    total = len(seed_res.kept)
-                    for idx, seed in enumerate(seed_res.kept, start=1):
+                    def _seed_prog(done: int, total: int, dom: str) -> None:
                         progress_bar.progress(
-                            (idx - 1) / total,
-                            text=f"Crawling & profiling {seed.domain} ({idx}/{total})...",
+                            done / max(total, 1),
+                            text=f"Profiled {dom} ({done}/{total})...",
                         )
-                        crawl_res = crawl_company_site(
-                            seed.domain,
-                            conn,
-                            cache_days=website_cache_days,
-                            timeout_seconds=float(crawl_cfg.get("timeout_seconds", 10)),
-                            delay_seconds=float(crawl_cfg.get("delay_seconds", 1.0)),
-                            max_chars=int(crawl_cfg.get("max_chars", 6000)),
-                            max_extra_pages=int(crawl_cfg.get("max_extra_pages", 5)),
-                            user_agent=str(
-                                crawl_cfg.get(
-                                    "user_agent",
-                                    "LookalikeEngine/1.0 (automated company research)",
-                                )
-                            ),
-                        )
-                        card, _ = build_company_card(
-                            claude_client,
-                            card_model,
-                            seed.domain,
-                            seed.company_name,
-                            crawl_res.text,
-                            conn,
-                            cache_days=website_cache_days,
-                        )
-                        profiles.append(
-                            {
-                                "company_name": seed.company_name,
-                                "domain": seed.domain,
-                                "card": card,
-                            }
-                        )
+
+                    profiles = profile_seeds_parallel(
+                        conn,
+                        claude_client,
+                        card_model,
+                        seed_res.kept,
+                        crawl_cfg=crawl_cfg,
+                        website_cache_days=website_cache_days,
+                        max_workers=max_workers,
+                        on_progress=_seed_prog,
+                    )
                     progress_bar.progress(1.0, text="Generating ICP anchor(s)...")
                     groups = generate_icp_anchors(claude_client, card_model, profiles)
                     st.session_state["seed_profiles"] = profiles
@@ -692,8 +671,14 @@ def render_app() -> None:
         # Step 3: Dry Run & Lookalike Search
         st.divider()
         st.subheader("3. Estimate Credits & Run Lookalike Search")
+        skip_candidate_crawl = st.checkbox(
+            "Fast Mode: skip crawling candidate websites when CompanyEnrich provides a summary",
+            value=False,
+            help="Faster, but slightly less nuanced if a candidate's CompanyEnrich summary is vague.",
+        )
         col_dry, col_run = st.columns(2)
         requests_per_second = float(search_cfg.get("requests_per_second", 5.0))
+        max_workers = int(search_cfg.get("max_workers", 6))
         exclude_domains = st.session_state.get("exclude_domains") or set()
 
         with col_dry:
@@ -726,9 +711,7 @@ def render_app() -> None:
                 else:
                     import anthropic
                     from engine.candidates import find_candidates
-                    from engine.crawl import crawl_company_site
-                    from engine.judge import judge_candidate
-                    from engine.profile import build_company_card
+                    from engine.runner import verify_candidates_parallel
                     from engine.score import pre_score_candidates, score_and_classify
 
                     conn = init_db(settings.db_path)
@@ -790,74 +773,29 @@ def render_app() -> None:
                                 max_employees=max_employees,
                                 max_to_verify=max_verify,
                             )
-                            seed_by_dom = {sp["domain"]: sp for sp in seed_profiles}
-                            anchor_by_grp = {g.group_name: g for g in edited_groups}
 
-                            verify_bar = st.progress(0.0, text="Verifying candidates...")
-                            total_v = max(len(to_verify), 1)
-                            for idx, cand in enumerate(to_verify, start=1):
-                                dom = cand["domain"]
+                            verify_bar = st.progress(0.0, text="Verifying candidates in parallel...")
+
+                            def _verify_prog(done: int, total: int, dom: str) -> None:
                                 verify_bar.progress(
-                                    (idx - 1) / total_v,
-                                    text=f"Verifying {dom} ({idx}/{len(to_verify)})...",
+                                    done / max(total, 1),
+                                    text=f"Verified {dom} ({done}/{total})...",
                                 )
-                                crawl_res = crawl_company_site(
-                                    dom,
-                                    conn,
-                                    cache_days=website_cache_days,
-                                    timeout_seconds=float(crawl_cfg.get("timeout_seconds", 10)),
-                                    delay_seconds=float(crawl_cfg.get("delay_seconds", 1.0)),
-                                    max_chars=int(crawl_cfg.get("max_chars", 6000)),
-                                    max_extra_pages=int(crawl_cfg.get("max_extra_pages", 5)),
-                                    user_agent=str(
-                                        crawl_cfg.get(
-                                            "user_agent",
-                                            "LookalikeEngine/1.0 (automated company research)",
-                                        )
-                                    ),
-                                )
-                                src_text = crawl_res.text
-                                if not src_text and cand.get("description"):
-                                    src_text = (
-                                        f"CompanyEnrich summary: {cand['description']}\n"
-                                        f"Industry: {cand.get('industry', '')}\n"
-                                        f"Employees: {cand.get('employees', '')}\n"
-                                        f"Country: {cand.get('country', '')}"
-                                    )
-                                cand_card, _ = build_company_card(
-                                    claude_client,
-                                    card_model,
-                                    dom,
-                                    cand.get("company_name") or dom,
-                                    src_text,
-                                    conn,
-                                    cache_days=website_cache_days,
-                                )
-                                grp = (
-                                    anchor_by_grp.get(cand.get("anchor_group", ""))
-                                    or edited_groups[0]
-                                )
-                                grp_seeds = [
-                                    seed_by_dom[sd]
-                                    for sd in grp.seed_domains
-                                    if sd in seed_by_dom
-                                ]
-                                verdict = judge_candidate(
-                                    claude_client,
-                                    judge_model,
-                                    anchor=grp.anchor,
-                                    seed_cards=grp_seeds or seed_profiles,
-                                    candidate_name=cand.get("company_name") or dom,
-                                    candidate_domain=dom,
-                                    candidate_card=cand_card,
-                                )
-                                cand["judge_passed"] = 1 if verdict["passed"] else 0
-                                cand["judge_confidence"] = verdict["confidence"]
-                                cand["overlapping_capabilities"] = verdict[
-                                    "overlapping_capabilities"
-                                ]
-                                cand["reason"] = verdict["reason"]
-                                cand["feedback"] = ""
+
+                            verify_candidates_parallel(
+                                conn,
+                                claude_client,
+                                card_model,
+                                judge_model,
+                                to_verify,
+                                seed_profiles=seed_profiles,
+                                groups=edited_groups,
+                                crawl_cfg=crawl_cfg,
+                                website_cache_days=website_cache_days,
+                                max_workers=max_workers,
+                                skip_crawl=skip_candidate_crawl,
+                                on_progress=_verify_prog,
+                            )
 
                             verify_bar.empty()
                             scored = score_and_classify(

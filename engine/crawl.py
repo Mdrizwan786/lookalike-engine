@@ -25,9 +25,9 @@ DEFAULT_PATHS: tuple[str, ...] = (
     "/",
     "/about",
     "/product",
+    "/pricing",
     "/solutions",
     "/customers",
-    "/pricing",
 )
 
 
@@ -93,10 +93,10 @@ def crawl_company_site(
     conn: sqlite3.Connection | None = None,
     *,
     cache_days: int = 90,
-    timeout_seconds: float = 10.0,
-    delay_seconds: float = 1.0,
-    max_chars: int = 6000,
-    max_extra_pages: int = 5,
+    timeout_seconds: float = 5.0,
+    delay_seconds: float = 0.4,
+    max_chars: int = 3500,
+    max_extra_pages: int = 3,
     user_agent: str = "LookalikeEngine/1.0 (automated company research)",
     paths: Iterable[str] = DEFAULT_PATHS,
     force_refresh: bool = False,

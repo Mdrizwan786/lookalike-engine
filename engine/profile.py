@@ -151,24 +151,35 @@ def _call_claude_json(
     user_prompt: str,
     max_tokens: int = 4096,
     json_schema: dict[str, Any] | None = None,
+    effort: str | None = None,
+    system_blocks: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     kwargs: dict[str, Any] = {
         "model": model,
         "max_tokens": max_tokens,
-        "system": system_prompt,
+        "system": system_blocks if system_blocks is not None else system_prompt,
         "messages": [{"role": "user", "content": user_prompt}],
     }
+    output_cfg: dict[str, Any] = {}
     if json_schema is not None:
-        kwargs["output_config"] = {
-            "format": {"type": "json_schema", "schema": json_schema}
-        }
+        output_cfg["format"] = {"type": "json_schema", "schema": json_schema}
+    if effort is not None:
+        output_cfg["effort"] = effort
+    if output_cfg:
+        kwargs["output_config"] = output_cfg
 
     try:
         response = client.messages.create(**kwargs)
     except anthropic.BadRequestError:
-        if "output_config" not in kwargs:
+        retried = False
+        if "output_config" in kwargs:
+            kwargs.pop("output_config")
+            retried = True
+        if isinstance(kwargs.get("system"), list):
+            kwargs["system"] = system_prompt
+            retried = True
+        if not retried:
             raise
-        kwargs.pop("output_config")
         response = client.messages.create(**kwargs)
 
     text_parts = [
@@ -232,6 +243,7 @@ Source text:
         user_prompt,
         max_tokens=4096,
         json_schema=CARD_JSON_SCHEMA,
+        effort="low",
     )
     card = _normalize_card(raw_card)
 
@@ -279,7 +291,7 @@ Return JSON in this exact structure:
 }}
 
 Seed profiles:
-{json.dumps(compact_seeds, indent=2)}
+{json.dumps(compact_seeds, separators=(",", ":"))}
 """
 
     data = _call_claude_json(
@@ -289,6 +301,7 @@ Seed profiles:
         user_prompt,
         max_tokens=4096,
         json_schema=ANCHOR_JSON_SCHEMA,
+        effort="medium",
     )
     raw_groups = data.get("groups") or []
     all_domains = [item["domain"] for item in seed_profiles]

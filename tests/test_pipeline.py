@@ -746,3 +746,127 @@ def test_streamlit_auth_and_public_mode(monkeypatch):
 
     monkeypatch.setenv("PUBLIC_MODE", "false")
     assert app.is_public_byok_mode() is False
+
+
+def test_judge_prompt_caching_and_parallel_runner(tmp_path: Path):
+    from engine.normalize import SeedCompany
+    from engine.runner import profile_seeds_parallel, verify_candidates_parallel
+
+    many_seeds = [
+        {"company_name": f"Seed{i}", "domain": f"seed{i}.com", "card": {"core_business": f"CRM {i}"}}
+        for i in range(10)
+    ]
+    fake_judge = FakeAnthropicClient(
+        [
+            {
+                "same_core_business": "yes",
+                "same_buyer": "yes",
+                "overlapping_capabilities": ["crm"],
+                "confidence": 0.9,
+                "reason": "Direct CRM match.",
+            }
+        ]
+    )
+    verdict = judge_candidate(
+        fake_judge,
+        "claude-sonnet-5-5",
+        anchor="B2B CRM SaaS",
+        seed_cards=many_seeds,
+        candidate_name="Acme CRM",
+        candidate_domain="acmecrm.com",
+        candidate_card={"core_business": "B2B CRM SaaS"},
+    )
+    assert verdict["passed"] is True
+    call_kwargs = fake_judge.calls[0]
+    assert call_kwargs["output_config"]["effort"] == "medium"
+    assert isinstance(call_kwargs["system"], list)
+    assert call_kwargs["system"][1]["cache_control"] == {"type": "ephemeral"}
+    assert "seed3.com" in call_kwargs["system"][1]["text"]
+    assert "seed4.com" not in call_kwargs["system"][1]["text"]
+
+    # Parallel runner test with 3 seeds and 3 candidates
+    conn = init_db(tmp_path / "cache.db")
+    card_payload = {
+        "core_business": "B2B CRM SaaS",
+        "buyer": "Sales teams",
+        "business_model": "B2B SaaS",
+        "capabilities": ["pipeline", "contacts", "reporting"],
+        "industries_served": ["Cross-industry"],
+        "b2b_or_b2c": "B2B",
+    }
+    judge_payload = {
+        "same_core_business": "yes",
+        "same_buyer": "yes",
+        "overlapping_capabilities": ["pipeline"],
+        "confidence": 0.85,
+        "reason": "Matches B2B CRM SaaS anchor.",
+    }
+
+    class ThreadSafeFakeClaude:
+        def __init__(self):
+            self.messages = self
+
+        def create(self, **kwargs):
+            sys_text = str(kwargs.get("system", ""))
+            payload = judge_payload if "ICP Anchor" in sys_text else card_payload
+            return SimpleNamespace(
+                content=[SimpleNamespace(type="text", text=json.dumps(payload))]
+            )
+
+    seeds = [
+        SeedCompany(company_name=f"S{i}", domain=f"s{i}.com")
+        for i in range(3)
+    ]
+    crawl_calls: list[str] = []
+
+    def fake_crawl(dom, *a, **kw):
+        crawl_calls.append(dom)
+        return SimpleNamespace(
+            domain=dom,
+            text=f"Website text for {dom}",
+            from_cache=False,
+            pages_fetched=1,
+            blocked_or_failed=False,
+            note="",
+        )
+
+    profiles = profile_seeds_parallel(
+        conn,
+        ThreadSafeFakeClaude(),
+        "claude-haiku-5-5",
+        seeds,
+        crawl_cfg={"max_chars": 3500},
+        max_workers=3,
+        crawl_fn=fake_crawl,
+    )
+    assert [p["domain"] for p in profiles] == ["s0.com", "s1.com", "s2.com"]
+    assert len(crawl_calls) == 3
+
+    cands = [
+        {
+            "domain": f"c{i}.com",
+            "company_name": f"Cand{i}",
+            "description": "Cloud CRM platform",
+            "anchor_group": "CRM",
+        }
+        for i in range(3)
+    ]
+    groups = [AnchorGroup(group_name="CRM", anchor="B2B CRM SaaS", seed_domains=["s0.com"])]
+    crawl_calls.clear()
+    verify_candidates_parallel(
+        conn,
+        ThreadSafeFakeClaude(),
+        "claude-haiku-5-5",
+        "claude-sonnet-5-5",
+        cands,
+        seed_profiles=profiles,
+        groups=groups,
+        crawl_cfg={"max_chars": 3500},
+        max_workers=3,
+        skip_crawl=True,
+        crawl_fn=fake_crawl,
+    )
+    # skip_crawl=True skips crawling when candidate already has description
+    assert crawl_calls == []
+    assert all(c["judge_passed"] == 1 for c in cands)
+    conn.close()
