@@ -143,7 +143,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
     )
     requests_per_second = float(search_cfg.get("requests_per_second", 5.0))
     max_workers = int(search_cfg.get("max_workers", 6))
-    min_pre_score = float(search_cfg.get("min_pre_score", 0.35))
+    min_pre_score = float(search_cfg.get("min_pre_score", 0.20))
     website_cache_days = int(cache_cfg.get("website_text", 90))
     countries = list(filters_cfg.get("countries") or [])
     min_employees = filters_cfg.get("min_employees")
@@ -310,8 +310,12 @@ def run_pipeline(args: argparse.Namespace) -> int:
         )
         skipped_low_pre = len(all_candidates) - len(to_verify)
         console.print(
-            f"  Pre-scored all {len(all_candidates)} candidate(s); verifying top [bold]{len(to_verify)}[/bold] with Claude"
-            + (f" ({skipped_low_pre} skipped below limit/min_pre_score)." if skipped_low_pre else ".")
+            f"  Pre-scored all {len(all_candidates)} candidate(s); verifying [bold]{len(to_verify)}[/bold] with Claude"
+            + (
+                f" ([yellow]{skipped_low_pre} skipped by max_verify/min_pre_score[/yellow])."
+                if skipped_low_pre
+                else "."
+            )
         )
 
         # Stage 5: Verify top candidates with Claude

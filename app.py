@@ -504,15 +504,21 @@ def render_app() -> None:
                 "Results per CompanyEnrich request",
                 min_value=1,
                 max_value=100,
-                value=int(search_cfg.get("results_per_request", 25)),
+                value=int(search_cfg.get("results_per_request", 20)),
             )
+        )
+        verify_all_fetched = st.checkbox(
+            "Verify all fetched leads (recommended)",
+            value=True,
+            help="Verify every CompanyEnrich result so paid leads are never left unverified.",
         )
         max_verify = int(
             st.number_input(
                 "Max candidates to verify with Claude",
                 min_value=1,
-                max_value=150,
-                value=int(search_cfg.get("max_candidates_to_verify", 30)),
+                max_value=300,
+                value=int(search_cfg.get("max_candidates_to_verify", 200)),
+                disabled=verify_all_fetched,
             )
         )
         countries_raw = st.text_input(
@@ -832,6 +838,17 @@ def render_app() -> None:
         st.subheader("3. Estimate Credits & Run Lookalike Search")
         if not stage_2_done:
             st.caption("Complete Stage 2 (Build Seed Cards & ICP Anchor) to unlock this stage.")
+        elif not verify_all_fetched:
+            expected_batches = sum(
+                max(1, (len(g.seed_domains) + 9) // 10) for g in edited_groups
+            )
+            expected_max_results = expected_batches * results_per_request
+            if max_verify < expected_max_results:
+                st.warning(
+                    f"{expected_batches} batch(es) × {results_per_request} results = up to "
+                    f"{expected_max_results} fetched leads, but 'Max candidates to verify' is {max_verify}. "
+                    "Enable 'Verify all fetched leads' or raise the cap so paid leads aren't skipped."
+                )
         skip_candidate_crawl = st.checkbox(
             "Fast Mode: skip crawling candidate websites when CompanyEnrich provides a summary",
             value=False,
@@ -936,14 +953,17 @@ def render_app() -> None:
                             )
                             st.warning("No candidates returned after exclusions/filters.")
                         else:
-                            min_pre_score = float(search_cfg.get("min_pre_score", 0.35))
+                            min_pre_score = float(search_cfg.get("min_pre_score", 0.20))
+                            effective_max_verify = (
+                                len(candidates) if verify_all_fetched else max_verify
+                            )
                             all_cands, to_verify = pre_score_candidates(
                                 candidates,
                                 seed_profiles,
                                 target_countries=countries,
                                 min_employees=min_employees,
                                 max_employees=max_employees,
-                                max_to_verify=max_verify,
+                                max_to_verify=effective_max_verify,
                                 min_pre_score=min_pre_score,
                             )
 
