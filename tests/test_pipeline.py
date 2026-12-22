@@ -1003,3 +1003,91 @@ def test_stage_strip_progression():
 
     s3 = app.compute_stage_statuses(seed_ready=True, anchor_ready=True, results_ready=True)
     assert [x["status"] for x in s3] == ["done", "done", "done", "active"]
+
+
+def test_lookalike_min_score_and_semantic_mode(tmp_path: Path):
+    from engine.candidates import build_search_payload
+
+    p_no_min = build_search_payload(["gusto.com"], set(), min_score=0.0)
+    assert "minScore" not in p_no_min["lookalike"]
+
+    p_with_min = build_search_payload(["gusto.com"], set(), min_score=0.55)
+    assert p_with_min["lookalike"]["minScore"] == 0.55
+
+    p_sem = build_search_payload(
+        ["gusto.com", "deel.com"],
+        {"excluded.com"},
+        search_mode="semantic",
+        semantic_query="B2B payroll SaaS for SMB HR teams",
+        page_size=25,
+    )
+    assert "lookalike" not in p_sem
+    assert p_sem["semantic"] == {"query": "B2B payroll SaaS for SMB HR teams"}
+    assert "gusto.com" in p_sem["filter"]["domain"]["notIn"]
+    assert p_sem["pageSize"] == 25
+
+    # Semantic mode sends 1 request per AnchorGroup (even with 12 seeds) and bills 2 credits/result
+    groups = [
+        AnchorGroup(
+            group_name="HR SaaS",
+            anchor="B2B payroll SaaS for SMB HR teams",
+            seed_domains=[f"seed{i}.com" for i in range(12)],
+        )
+    ]
+    bodies_seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies_seen.append(json.loads(request.content.decode()))
+        if request.url.path == "/v2/companies/search/count":
+            return httpx.Response(200, json={"count": 30})
+        if request.url.path == "/v2/companies/search/preview":
+            return httpx.Response(403, json={"detail": "Preview unavailable"})
+        if request.url.path == "/v2/companies/search":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": "s1",
+                            "name": "Rippling",
+                            "domain": "rippling.com",
+                            "employees": "501-1K",
+                            "industry": "HR Software",
+                            "location": {"country": {"code": "US"}},
+                        }
+                    ],
+                    "scores": {"s1": 0.88},
+                },
+            )
+        return httpx.Response(404)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    dry = dry_run_estimate(
+        "test-key",
+        groups,
+        set(),
+        results_per_request=20,
+        search_mode="semantic",
+        client=client,
+    )
+    assert dry.batches == 1
+    assert dry.estimated_results == 20
+    assert dry.estimated_credits == 40
+    assert dry.credits_per_result == 2
+    assert bodies_seen[0]["semantic"] == {"query": "B2B payroll SaaS for SMB HR teams"}
+
+    conn = init_db(tmp_path / "cache.db")
+    cands, credits = find_candidates(
+        "test-key",
+        groups,
+        set(),
+        conn,
+        results_per_request=20,
+        search_mode="semantic",
+        client=client,
+    )
+    assert credits == 2
+    assert len(cands) == 1
+    assert len(cands[0]["matched_seeds"]) == 12
+    conn.close()
+    client.close()

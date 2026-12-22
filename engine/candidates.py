@@ -18,6 +18,7 @@ BASE_URL = "https://api.companyenrich.com"
 MAX_SEEDS_PER_REQUEST = 10
 MAX_RESULTS_PER_REQUEST = 100
 CREDITS_PER_LOOKALIKE_RESULT = 5
+CREDITS_PER_SEMANTIC_RESULT = 2
 
 EMPLOYEE_BUCKETS: tuple[tuple[int, int | None, str], ...] = (
     (1, 10, "1-10"),
@@ -49,6 +50,8 @@ class DryRunSummary:
     estimated_credits: int
     previews: list[dict[str, Any]] = field(default_factory=list)
     preview_note: str = ""
+    search_mode: str = "lookalike"
+    credits_per_result: int = CREDITS_PER_LOOKALIKE_RESULT
 
 
 def chunk_domains(domains: list[str], chunk_size: int = MAX_SEEDS_PER_REQUEST) -> list[list[str]]:
@@ -117,11 +120,26 @@ def build_search_payload(
     min_employees: int | None = None,
     max_employees: int | None = None,
     include_page_size: bool = True,
+    search_mode: str = "lookalike",
+    semantic_query: str | None = None,
+    min_score: float | None = None,
 ) -> dict[str, Any]:
-    """Build JSON payload for CompanyEnrich v2 lookalike search/count/preview."""
-    payload: dict[str, Any] = {
-        "lookalike": {"domains": seed_domains[:MAX_SEEDS_PER_REQUEST]}
-    }
+    """Build JSON payload for CompanyEnrich v2 lookalike/semantic search, count, or preview."""
+    mode = (search_mode or "lookalike").strip().lower()
+    if mode == "semantic":
+        query_text = (semantic_query or "").strip()[:500]
+        if not query_text:
+            raise ValueError(
+                "semantic_query must be non-empty when search_mode='semantic'."
+            )
+        payload: dict[str, Any] = {"semantic": {"query": query_text}}
+    else:
+        lookalike_obj: dict[str, Any] = {
+            "domains": seed_domains[:MAX_SEEDS_PER_REQUEST]
+        }
+        if min_score is not None and float(min_score) > 0.0:
+            lookalike_obj["minScore"] = max(0.0, min(1.0, round(float(min_score), 4)))
+        payload = {"lookalike": lookalike_obj}
 
     filter_obj: dict[str, Any] = {}
     not_in = sorted(exclude_domains | set(seed_domains))
@@ -234,6 +252,27 @@ def _extract_score(item: dict[str, Any], scores_map: dict[str, Any]) -> float:
     return max(0.0, min(1.0, val))
 
 
+def _credits_rate_for_mode(search_mode: str) -> tuple[str, int]:
+    mode = (search_mode or "lookalike").strip().lower()
+    if mode == "semantic":
+        return "semantic", CREDITS_PER_SEMANTIC_RESULT
+    return "lookalike", CREDITS_PER_LOOKALIKE_RESULT
+
+
+def _build_batch_jobs(
+    groups: list[AnchorGroup], mode: str
+) -> list[tuple[AnchorGroup, list[str], str | None]]:
+    jobs: list[tuple[AnchorGroup, list[str], str | None]] = []
+    if mode == "semantic":
+        for grp in groups:
+            jobs.append((grp, list(grp.seed_domains), grp.anchor))
+    else:
+        for grp in groups:
+            for batch in chunk_domains(grp.seed_domains, MAX_SEEDS_PER_REQUEST):
+                jobs.append((grp, batch, None))
+    return jobs
+
+
 def dry_run_estimate(
     api_key: str,
     groups: list[AnchorGroup],
@@ -244,15 +283,16 @@ def dry_run_estimate(
     min_employees: int | None = None,
     max_employees: int | None = None,
     requests_per_second: float = 5.0,
+    search_mode: str = "lookalike",
+    min_score: float | None = None,
     client: httpx.Client | None = None,
 ) -> DryRunSummary:
-    """Use free count and preview endpoints to estimate lookalike credits."""
+    """Use free count and preview endpoints to estimate search credits."""
+    mode, rate = _credits_rate_for_mode(search_mode)
     all_seed_domains = {d for g in groups for d in g.seed_domains}
     combined_exclude = exclude_domains | all_seed_domains
 
-    batches: list[list[str]] = []
-    for grp in groups:
-        batches.extend(chunk_domains(grp.seed_domains, MAX_SEEDS_PER_REQUEST))
+    jobs = _build_batch_jobs(groups, mode)
 
     total_available = 0
     estimated_results = 0
@@ -265,7 +305,7 @@ def dry_run_estimate(
     own_client = client is None
     active_client = client or httpx.Client(timeout=httpx.Timeout(20.0))
     try:
-        for idx, batch in enumerate(batches):
+        for idx, (_grp, batch, sem_query) in enumerate(jobs):
             if idx > 0:
                 time.sleep(delay)
 
@@ -276,6 +316,9 @@ def dry_run_estimate(
                 min_employees=min_employees,
                 max_employees=max_employees,
                 include_page_size=False,
+                search_mode=mode,
+                semantic_query=sem_query,
+                min_score=min_score,
             )
             count_resp = _post_companyenrich(
                 active_client, api_key, "/v2/companies/search/count", count_payload
@@ -329,12 +372,14 @@ def dry_run_estimate(
             active_client.close()
 
     return DryRunSummary(
-        batches=len(batches),
+        batches=len(jobs),
         total_available=total_available,
         estimated_results=estimated_results,
-        estimated_credits=estimated_results * CREDITS_PER_LOOKALIKE_RESULT,
+        estimated_credits=estimated_results * rate,
         previews=previews[:25],
         preview_note=preview_note,
+        search_mode=mode,
+        credits_per_result=rate,
     )
 
 
@@ -349,19 +394,19 @@ def find_candidates(
     min_employees: int | None = None,
     max_employees: int | None = None,
     requests_per_second: float = 5.0,
+    search_mode: str = "lookalike",
+    min_score: float | None = None,
     client: httpx.Client | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
-    """Query CompanyEnrich lookalike search across seed batches and merge candidates.
+    """Query CompanyEnrich lookalike or semantic search across groups and merge candidates.
 
     Returns (merged_candidates, estimated_credits_spent).
     """
+    mode, rate = _credits_rate_for_mode(search_mode)
     all_seed_domains = {d for g in groups for d in g.seed_domains}
     combined_exclude = exclude_domains | all_seed_domains
 
-    batch_jobs: list[tuple[AnchorGroup, list[str]]] = []
-    for grp in groups:
-        for batch in chunk_domains(grp.seed_domains, MAX_SEEDS_PER_REQUEST):
-            batch_jobs.append((grp, batch))
+    batch_jobs = _build_batch_jobs(groups, mode)
 
     merged: dict[str, dict[str, Any]] = {}
     total_returned = 0
@@ -370,7 +415,7 @@ def find_candidates(
     own_client = client is None
     active_client = client or httpx.Client(timeout=httpx.Timeout(30.0))
     try:
-        for idx, (grp, batch) in enumerate(batch_jobs):
+        for idx, (grp, batch, sem_query) in enumerate(batch_jobs):
             if idx > 0:
                 time.sleep(delay)
 
@@ -382,6 +427,9 @@ def find_candidates(
                 min_employees=min_employees,
                 max_employees=max_employees,
                 include_page_size=True,
+                search_mode=mode,
+                semantic_query=sem_query,
+                min_score=min_score,
             )
             data = _post_companyenrich(
                 active_client, api_key, "/v2/companies/search", payload
@@ -462,4 +510,4 @@ def find_candidates(
         key=lambda c: (c["vote_count"], c["provider_score"]),
         reverse=True,
     )
-    return candidates, total_returned * CREDITS_PER_LOOKALIKE_RESULT
+    return candidates, total_returned * rate

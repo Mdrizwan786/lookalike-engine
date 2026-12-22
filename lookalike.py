@@ -99,6 +99,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Append judge-rejected domains (judge_passed=0) to the exclude CSV to avoid re-paying on future runs.",
     )
+    parser.add_argument(
+        "--mode",
+        choices=["lookalike", "semantic"],
+        default=None,
+        help="CompanyEnrich discovery mode: 'lookalike' (5 credits/lead) or 'semantic' (2 credits/lead).",
+    )
+    parser.add_argument(
+        "--min-score",
+        type=float,
+        default=None,
+        help="CompanyEnrich lookalike.minScore threshold (0.0 to 1.0) to filter weak matches server-side.",
+    )
     return parser.parse_args(argv)
 
 
@@ -144,6 +156,16 @@ def run_pipeline(args: argparse.Namespace) -> int:
     requests_per_second = float(search_cfg.get("requests_per_second", 5.0))
     max_workers = int(search_cfg.get("max_workers", 6))
     min_pre_score = float(search_cfg.get("min_pre_score", 0.20))
+    search_mode = (
+        args.mode
+        if args.mode is not None
+        else str(search_cfg.get("mode", "lookalike"))
+    )
+    min_score = (
+        args.min_score
+        if args.min_score is not None
+        else search_cfg.get("min_score", 0.0)
+    )
     website_cache_days = int(cache_cfg.get("website_text", 90))
     countries = list(filters_cfg.get("countries") or [])
     min_employees = filters_cfg.get("min_employees")
@@ -249,12 +271,15 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 min_employees=min_employees,
                 max_employees=max_employees,
                 requests_per_second=requests_per_second,
+                search_mode=search_mode,
+                min_score=min_score,
             )
             console.print(
-                f"  Batches: [bold]{summary.batches}[/bold] | "
+                f"  Mode: [bold]{summary.search_mode}[/bold] | "
+                f"Batches: [bold]{summary.batches}[/bold] | "
                 f"Matching companies available: [bold]{summary.total_available}[/bold] | "
                 f"Estimated results fetched: [bold]{summary.estimated_results}[/bold] | "
-                f"Estimated credits (~5/result): [bold yellow]{summary.estimated_credits}[/bold yellow]"
+                f"Estimated credits (~{summary.credits_per_result}/result): [bold yellow]{summary.estimated_credits}[/bold yellow]"
             )
             if summary.preview_note:
                 console.print(f"  [yellow]{summary.preview_note}[/yellow]")
@@ -289,6 +314,8 @@ def run_pipeline(args: argparse.Namespace) -> int:
             min_employees=min_employees,
             max_employees=max_employees,
             requests_per_second=requests_per_second,
+            search_mode=search_mode,
+            min_score=min_score,
         )
         console.print(
             f"  Found [bold]{len(candidates)}[/bold] unique candidate(s) (est. {credits_spent} CompanyEnrich credits)."

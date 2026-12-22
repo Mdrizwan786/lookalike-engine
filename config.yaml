@@ -3,6 +3,8 @@ models:
   judge: claude-sonnet-5-5       # stronger model for the final verdict
 
 search:
+  mode: lookalike               # "lookalike" (5 credits/lead) or "semantic" (2 credits/lead)
+  min_score: 0.0                # lookalike.minScore (0.0..1.0); e.g. 0.50 drops weak matches before billing
   results_per_request: 20       # CompanyEnrich maximum per request
   max_candidates_to_verify: 200 # verify all fetched leads (up to 200) by default
   min_pre_score: 0.20           # skip Claude only on truly weak leads

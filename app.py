@@ -499,6 +499,31 @@ def render_app() -> None:
             st.divider()
 
         st.header("Search & Scoring Settings")
+        default_mode = str(search_cfg.get("mode", "lookalike")).strip().lower()
+        if default_mode not in ("lookalike", "semantic"):
+            default_mode = "lookalike"
+        search_mode = st.radio(
+            "Discovery mode",
+            options=["lookalike", "semantic"],
+            index=0 if default_mode == "lookalike" else 1,
+            format_func=lambda m: (
+                "Lookalike (5 credits/lead)"
+                if m == "lookalike"
+                else "Semantic ICP (2 credits/lead)"
+            ),
+            help="Lookalike matches seed domains (5 cr/lead). Semantic searches by your ICP anchor sentence (2 cr/lead).",
+        )
+        min_score = float(
+            st.slider(
+                "Min similarity (minScore)",
+                min_value=0.0,
+                max_value=0.95,
+                value=float(search_cfg.get("min_score", 0.0) or 0.0),
+                step=0.05,
+                disabled=(search_mode != "lookalike"),
+                help="Server-side Lookalike cutoff (0 = off). Higher values tell CompanyEnrich to drop weak matches before billing.",
+            )
+        )
         results_per_request = int(
             st.number_input(
                 "Results per CompanyEnrich request",
@@ -839,8 +864,12 @@ def render_app() -> None:
         if not stage_2_done:
             st.caption("Complete Stage 2 (Build Seed Cards & ICP Anchor) to unlock this stage.")
         elif not verify_all_fetched:
-            expected_batches = sum(
-                max(1, (len(g.seed_domains) + 9) // 10) for g in edited_groups
+            expected_batches = (
+                len(edited_groups)
+                if search_mode == "semantic"
+                else sum(
+                    max(1, (len(g.seed_domains) + 9) // 10) for g in edited_groups
+                )
             )
             expected_max_results = expected_batches * results_per_request
             if max_verify < expected_max_results:
@@ -882,6 +911,8 @@ def render_app() -> None:
                                 min_employees=min_employees,
                                 max_employees=max_employees,
                                 requests_per_second=requests_per_second,
+                                search_mode=search_mode,
+                                min_score=min_score,
                             )
                         st.session_state["dry_run_summary"] = summary
                     except CompanyEnrichError as exc:
@@ -942,6 +973,8 @@ def render_app() -> None:
                                 min_employees=min_employees,
                                 max_employees=max_employees,
                                 requests_per_second=requests_per_second,
+                                search_mode=search_mode,
+                                min_score=min_score,
                             )
 
                         if not candidates:
@@ -1027,7 +1060,10 @@ def render_app() -> None:
             m1.metric("API Batches", dry_summary.batches)
             m2.metric("Matching Companies", dry_summary.total_available)
             m3.metric("Est. Results Fetched", dry_summary.estimated_results)
-            m4.metric("Est. Credits (~5/result)", dry_summary.estimated_credits)
+            m4.metric(
+                f"Est. Credits (~{dry_summary.credits_per_result}/result)",
+                dry_summary.estimated_credits,
+            )
             if dry_summary.preview_note:
                 st.info(dry_summary.preview_note)
             if dry_summary.previews:
